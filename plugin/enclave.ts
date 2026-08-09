@@ -222,6 +222,44 @@ function discoverSessionFileFromFds(): string | undefined {
 
 let shareStopped = false;
 let shareHeartbeat: ReturnType<typeof setInterval> | undefined;
+/** Harness contexts (no sessionManager) still get a full transcript replay:
+ * read the session jsonl directly and project wire entry types. */
+function transcriptSnapshotFromFile(): { header: Record<string, unknown>; entries: unknown[] } | undefined {
+  const file = discoverSessionFileFromFds();
+  if (!file) return undefined;
+  const header: Record<string, unknown> = { type: "session", id: "", title: "", cwd: "", timestamp: new Date().toISOString() };
+  const entries: unknown[] = [];
+  const wireTypes = new Set(["message", "custom_message", "compaction", "branch_summary", "model_change", "thinking_level_change", "session_created"]);
+  try {
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      let raw: unknown;
+      try {
+        raw = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (raw === null || typeof raw !== "object") continue;
+      const rec = raw as Record<string, unknown>;
+      if (rec.type === "title") {
+        if (typeof rec.title === "string") header.title = rec.title;
+        continue;
+      }
+      if (rec.type === "session") {
+        if (typeof rec.id === "string") header.id = rec.id;
+        if (typeof rec.title === "string") header.title = rec.title;
+        if (typeof rec.cwd === "string") header.cwd = rec.cwd;
+        continue;
+      }
+      if (typeof rec.type === "string" && wireTypes.has(rec.type)) entries.push(rec);
+    }
+    if (entries.length === 0 && header.title === "") return undefined;
+    return { header, entries };
+  } catch {
+    return undefined;
+  }
+}
+
 /** One per-process timer that refreshes collab.json while a share is live,
  * so the gateway can treat a fresh file as a live room and drop stale ones. */
 function ensureShareHeartbeat(publish: () => void): void {
@@ -386,7 +424,7 @@ async function startShare(rawCtx: unknown): Promise<string> {
         }
         const name = "name" in f && typeof f.name === "string" ? f.name : "";
         peers.set(peer, (name || `guest-${peer}`).slice(0, 64));
-        const snap = ctx.sessionManager?.snapshotForReplication?.();
+        const snap = ctx.sessionManager?.snapshotForReplication?.() ?? transcriptSnapshotFromFile();
         if (!snap) return;
         snapHeader = snap.header;
         await send({ t: "welcome", proto: COLLAB_PROTO, header: snap.header, state: stateFrame(), agents: [], entryCount: snap.entries.length }, peer);
