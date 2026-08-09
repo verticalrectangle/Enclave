@@ -207,10 +207,13 @@ function autoShareMarker(): boolean {
   }
 }
 
+let shareStopped = false;
+
 async function startShare(rawCtx: unknown): Promise<string> {
   const ctx = rawCtx as unknown as Runtime; // omp command context is a stable runtime contract
   installAsk(ctx);
   if (current) return current.link;
+  shareStopped = false;
 
   const roomId = b64url(rand(ROOM_ID_BYTES));
   const rawKey = rand(32);
@@ -220,9 +223,14 @@ async function startShare(rawCtx: unknown): Promise<string> {
   const shareToken = b64url(rand(32)); // guest auth token for this share (never embedded in the link)
 
   const peers = new Map<number, string>();
-  const ws = new WebSocket(`${RELAY}/r/${roomId}?role=host`);
-  const socket = ws as unknown as WebSocketWithBinary;
-  socket.binaryType = "arraybuffer";
+  let reconnectAttempt = 0;
+  const connect = (): WebSocket => {
+    const ws = new WebSocket(`${RELAY}/r/${roomId}?role=host`);
+    const socket = ws as unknown as WebSocketWithBinary;
+    socket.binaryType = "arraybuffer";
+    return ws;
+  };
+  let ws = connect();
 
   const send = async (frame: unknown, peer = 0) => {
     try { ws.send(packEnvelope(peer, await seal(key, frame))); } catch { /* socket closed */ }
@@ -271,27 +279,60 @@ async function startShare(rawCtx: unknown): Promise<string> {
     }
   }
 
-  ws.onmessage = async (ev: unknown) => {
-    if (ev && typeof ev === "object" && "data" in ev) {
-      const data = ev.data;
-      if (typeof data === "string") {
-        const msg = JSON.parse(data) as unknown;
-        if (msg && typeof msg === "object" && "t" in msg && typeof msg.t === "string") {
-          if (msg.t === "peer-left" && "peer" in msg && typeof msg.peer === "number") {
-            peers.delete(msg.peer);
+  const attachMessageHandlers = (socket: WebSocket): void => {
+    socket.onmessage = async (ev: unknown) => {
+      if (ev && typeof ev === "object" && "data" in ev) {
+        const data = ev.data;
+        if (typeof data === "string") {
+          const msg = JSON.parse(data) as unknown;
+          if (msg && typeof msg === "object" && "t" in msg && typeof msg.t === "string") {
+            if (msg.t === "peer-left" && "peer" in msg && typeof msg.peer === "number") {
+              peers.delete(msg.peer);
+            }
           }
+          return;
         }
+        if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+          const env = unpackEnvelope(new Uint8Array(data));
+          if (!env) return;
+          let frame: unknown;
+          try { frame = await open(key, env.payload); } catch { return; }
+          await onGuestFrame(frame, env.peerId);
+        }
+      }
+    };
+    socket.onclose = () => {
+      if (shareStopped) {
+        current = null;
+        if (collabFile) {
+          try { rmSync(collabFile, { force: true }); } catch {}
+        }
+        for (const p of pendingUi.values()) p.resolve({ kind: "unavailable" });
+        pendingUi.clear();
         return;
       }
-      if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
-        const env = unpackEnvelope(new Uint8Array(data));
-        if (!env) return;
-        let frame: unknown;
-        try { frame = await open(key, env.payload); } catch { return; }
-        await onGuestFrame(frame, env.peerId);
-      }
-    }
+      // Transient drop (relay restart, idle timeout): re-register the room
+      // with the same id/key/token. Rooms are in-memory relay state — without
+      // this a single blip kills the share until the runtime restarts.
+      const delay = Math.min(1000 * 2 ** reconnectAttempt, 30000) * (0.75 + Math.random() * 0.5);
+      reconnectAttempt += 1;
+      setTimeout(() => {
+        if (shareStopped) return;
+        try {
+          ws = connect();
+          attachMessageHandlers(ws);
+          if (collabFile) {
+            writeFileSync(
+              collabFile,
+              JSON.stringify({ link, viewLink: formatViewLink(roomId, rawKey), roomId, relayUrl: RELAY, token: shareToken, updatedAt: new Date().toISOString() }, null, 2),
+              { encoding: "utf8", mode: 0o600 },
+            );
+          }
+        } catch {}
+      }, delay);
+    };
   };
+  attachMessageHandlers(ws);
 
   async function onGuestFrame(frame: unknown, peer: number): Promise<void> {
     if (!frame || typeof frame !== "object") return;
@@ -403,15 +444,6 @@ async function startShare(rawCtx: unknown): Promise<string> {
   }
   on?.("agent_start", () => { void send({ t: "event", event: { type: "agent_start" } }); void send({ t: "state", state: stateFrame() }); });
   on?.("agent_end", () => { void send({ t: "event", event: { type: "agent_end" } }); void send({ t: "state", state: stateFrame() }); });
-
-  ws.onclose = () => {
-    current = null;
-    if (collabFile) {
-      try { rmSync(collabFile, { force: true }); } catch {}
-    }
-    for (const p of pendingUi.values()) p.resolve({ kind: "unavailable" });
-    pendingUi.clear();
-  };
 
   return link;
 }
