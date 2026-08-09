@@ -222,6 +222,20 @@ async function startShare(rawCtx: unknown): Promise<string> {
   const link = formatLink(roomId, rawKey, writeToken);
   const shareToken = b64url(rand(32)); // guest auth token for this share (never embedded in the link)
 
+  // Diagnostics: what the harness ctx exposes (for debugging discovery gaps).
+  try {
+    writeFileSync(
+      `/tmp/enclave-ctx-${process.pid}.json`,
+      JSON.stringify({
+        hasSessionManager: !!ctx.sessionManager,
+        hasGetSessionFile: typeof ctx.sessionManager?.getSessionFile,
+        hasGetSessionId: typeof ctx.sessionManager?.getSessionId,
+        sessionId: sessionIdForShare,
+      }),
+      "utf8",
+    );
+  } catch {}
+
   const peers = new Map<number, string>();
   let reconnectAttempt = 0;
   const connect = (): WebSocket => {
@@ -252,32 +266,37 @@ async function startShare(rawCtx: unknown): Promise<string> {
   // Publish the room link next to the session transcript so external clients
   // (the Omperator appserver's collab guest) can discover and join it without
   // a user pasting a link. Path: <session file minus .jsonl>/collab.json.
+  const sessionIdForShare = ctx.sessionManager?.getSessionId?.() ?? "";
   const collabFile = (() => {
     const file = ctx.sessionManager?.getSessionFile?.();
     if (!file || !file.endsWith(".jsonl")) return undefined;
     return file.slice(0, -".jsonl".length) + "/collab.json";
   })();
-  if (collabFile) {
-    try {
-      const dir = collabFile.slice(0, collabFile.lastIndexOf("/"));
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      writeFileSync(
-        collabFile,
-        JSON.stringify({
-          link,
-          viewLink: formatViewLink(roomId, rawKey),
-          roomId,
-          relayUrl: RELAY,
-          token: shareToken,
-          updatedAt: new Date().toISOString(),
-        }, null, 2),
-        { encoding: "utf8", mode: 0o600 },
-      );
-    } catch (err) {
-      try { process?.stderr?.write?.(`enclave: failed to publish collab.json: ${String(err)}
+  // Discovery-dir fallback: harness-spawned runtimes expose getSessionId but
+  // often not getSessionFile, so also publish to ~/.omp/collab/rooms/<id>.json
+  // — the gateway scans both locations.
+  const collabDiscoveryFile = sessionIdForShare
+    ? join(homedir(), ".omp", "collab", "rooms", `${sessionIdForShare}.json`)
+    : undefined;
+  const collabPayload = () => JSON.stringify(
+    { link, viewLink: formatViewLink(roomId, rawKey), roomId, relayUrl: RELAY, token: shareToken, updatedAt: new Date().toISOString() },
+    null,
+    2,
+  );
+  const publishCollabFile = () => {
+    for (const file of [collabFile, collabDiscoveryFile]) {
+      if (!file) continue;
+      try {
+        const dir = file.slice(0, file.lastIndexOf("/"));
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        writeFileSync(file, collabPayload(), { encoding: "utf8", mode: 0o600 });
+      } catch (err) {
+        try { process?.stderr?.write?.(`enclave: failed to publish collab.json: ${String(err)}
 `); } catch {}
+      }
     }
-  }
+  };
+  publishCollabFile();
 
   const attachMessageHandlers = (socket: WebSocket): void => {
     socket.onmessage = async (ev: unknown) => {
@@ -304,8 +323,10 @@ async function startShare(rawCtx: unknown): Promise<string> {
     socket.onclose = () => {
       if (shareStopped) {
         current = null;
-        if (collabFile) {
-          try { rmSync(collabFile, { force: true }); } catch {}
+        for (const file of [collabFile, collabDiscoveryFile]) {
+          if (file) {
+            try { rmSync(file, { force: true }); } catch {}
+          }
         }
         for (const p of pendingUi.values()) p.resolve({ kind: "unavailable" });
         pendingUi.clear();
@@ -321,13 +342,7 @@ async function startShare(rawCtx: unknown): Promise<string> {
         try {
           ws = connect();
           attachMessageHandlers(ws);
-          if (collabFile) {
-            writeFileSync(
-              collabFile,
-              JSON.stringify({ link, viewLink: formatViewLink(roomId, rawKey), roomId, relayUrl: RELAY, token: shareToken, updatedAt: new Date().toISOString() }, null, 2),
-              { encoding: "utf8", mode: 0o600 },
-            );
-          }
+          publishCollabFile();
         } catch {}
       }, delay);
     };
