@@ -19,9 +19,9 @@
  *   guest→host  hello / prompt / abort / enclave-cmd / ui-response
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
-import { homedir } from "node:os";
+import { arch, cpus, homedir, hostname, totalmem } from "node:os";
 
 const COLLAB_PROTO = 3;
 const ROOM_ID_BYTES = 16;
@@ -222,6 +222,80 @@ function discoverSessionFileFromFds(): string | undefined {
 
 let shareStopped = false;
 let shareHeartbeat: ReturnType<typeof setInterval> | undefined;
+
+// ---- Gateway registration (push model) -------------------------------------
+// The runtime tells the Tailscale gateway it is up: node announce + one room
+// registration per shared session, refreshed every 30s. The gateway expires
+// entries 90s after the last heartbeat — no session files are scanned.
+const GATEWAY_BASE = process.env.ENCLAVE_GATEWAY_URL ?? "http://127.0.0.1:4194";
+let gatewayToken = "";
+function loadGatewayToken(): string {
+  if (gatewayToken !== "") return gatewayToken;
+  const fromEnv = process.env.ENCLAVE_GATEWAY_TOKEN;
+  if (fromEnv !== undefined && fromEnv !== "") {
+    gatewayToken = fromEnv;
+    return fromEnv;
+  }
+  const runtimeDir = process.env.XDG_RUNTIME_DIR;
+  const candidates: string[] = [];
+  if (runtimeDir !== undefined && runtimeDir !== "") candidates.push(join(runtimeDir, "omp", "enclave-token"));
+  candidates.push(join(homedir(), ".omp", "enclave-token"));
+  for (const candidate of candidates) {
+    try {
+      const token = readFileSync(candidate, "utf8").trim();
+      if (token.length >= 16) {
+        gatewayToken = token;
+        return token;
+      }
+    } catch {
+      // try the next candidate
+    }
+  }
+  return "";
+}
+async function gatewayCall(path: string, method: "POST" | "DELETE", payload?: unknown): Promise<void> {
+  const token = loadGatewayToken();
+  if (token === "") return; // no gateway configured yet — the heartbeat retries
+  try {
+    await fetch(`${GATEWAY_BASE}${path}`, {
+      method,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: payload === undefined ? undefined : JSON.stringify(payload),
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch (err) {
+    try {
+      process?.stderr?.write?.(`enclave: gateway ${method} ${path} failed: ${String(err)}
+`);
+    } catch {
+      // stderr unavailable
+    }
+  }
+}
+function nodeAnnouncement(): Record<string, unknown> {
+  return {
+    nodeId: hostname(),
+    hostname: hostname(),
+    arch: arch(),
+    cpuCount: cpus().length,
+    memoryBytes: totalmem(),
+    version: process.env.OMP_VERSION ?? "",
+  };
+}
+/** Title from the session transcript's first line ({type:"title"|"session",title}). */
+function sessionTitleFromFile(file: string | undefined): string {
+  if (!file) return "";
+  try {
+    const firstLine = readFileSync(file, "utf8").split(/\r?\n/, 1)[0] ?? "";
+    const parsed = JSON.parse(firstLine) as { type?: string; title?: unknown };
+    if ((parsed.type === "title" || parsed.type === "session") && typeof parsed.title === "string") {
+      return parsed.title;
+    }
+  } catch {
+    // unreadable or not yet written — registration carries an empty title
+  }
+  return "";
+}
 /** Harness contexts (no sessionManager) still get a full transcript replay:
  * read the session jsonl directly and project wire entry types. */
 function transcriptSnapshotFromFile(): { header: Record<string, unknown>; entries: unknown[] } | undefined {
@@ -260,8 +334,8 @@ function transcriptSnapshotFromFile(): { header: Record<string, unknown>; entrie
   }
 }
 
-/** One per-process timer that refreshes collab.json while a share is live,
- * so the gateway can treat a fresh file as a live room and drop stale ones. */
+/** One per-process timer that re-registers with the gateway while a share is
+ * live — the gateway expires entries 90s after the last heartbeat. */
 function ensureShareHeartbeat(publish: () => void): void {
   if (shareHeartbeat) return;
   shareHeartbeat = setInterval(() => {
@@ -310,41 +384,29 @@ async function startShare(rawCtx: unknown): Promise<string> {
 
   current = { link, token: shareToken, send, peers };
 
-  // Publish the room link next to the session transcript so external clients
-  // (the Omperator appserver's collab guest) can discover and join it without
-  // a user pasting a link. Path: <session file minus .jsonl>/collab.json.
-  const sessionIdForShare = ctx.sessionManager?.getSessionId?.() ?? "";
-  const collabFile = (() => {
-    const file = ctx.sessionManager?.getSessionFile?.() ?? discoverSessionFileFromFds();
-    if (!file || !file.endsWith(".jsonl")) return undefined;
-    return file.slice(0, -".jsonl".length) + "/collab.json";
-  })();
-  // Discovery-dir fallback: harness-spawned runtimes expose getSessionId but
-  // often not getSessionFile, so also publish to ~/.omp/collab/rooms/<id>.json
-  // — the gateway scans both locations.
-  const collabDiscoveryFile = sessionIdForShare
-    ? join(homedir(), ".omp", "collab", "rooms", `${sessionIdForShare}.json`)
-    : undefined;
-  const collabPayload = () => JSON.stringify(
-    { link, viewLink: formatViewLink(roomId, rawKey), roomId, relayUrl: RELAY, token: shareToken, updatedAt: new Date().toISOString() },
-    null,
-    2,
-  );
-  const publishCollabFile = () => {
-    for (const file of [collabFile, collabDiscoveryFile]) {
-      if (!file) continue;
-      try {
-        const dir = file.slice(0, file.lastIndexOf("/"));
-        mkdirSync(dir, { recursive: true, mode: 0o700 });
-        writeFileSync(file, collabPayload(), { encoding: "utf8", mode: 0o600 });
-      } catch (err) {
-        try { process?.stderr?.write?.(`enclave: failed to publish collab.json: ${String(err)}
-`); } catch {}
-      }
+  // Register with the Tailscale gateway (push model): node announce + room.
+  // The gateway serves /v1/rooms from these registrations; nothing on disk is
+  // scanned. The 30s heartbeat keeps both entries fresh; stopping the share
+  // deregisters the room.
+  const sessionFileForShare = ctx.sessionManager?.getSessionFile?.() ?? discoverSessionFileFromFds();
+  const sessionIdForShare = ctx.sessionManager?.getSessionId?.()
+    ?? (sessionFileForShare?.endsWith(".jsonl") ? sessionFileForShare.slice(0, -".jsonl".length).split("_").pop() ?? "" : "");
+  const nodeId = hostname();
+  const roomRegistration = () => ({
+    sessionId: sessionIdForShare,
+    title: sessionTitleFromFile(sessionFileForShare) ?? snapHeader?.title ?? "",
+    roomId,
+    link,
+    token: shareToken,
+  });
+  const registerWithGateway = () => {
+    void gatewayCall("/v1/nodes", "POST", nodeAnnouncement());
+    if (sessionIdForShare) {
+      void gatewayCall(`/v1/nodes/${encodeURIComponent(nodeId)}/rooms`, "POST", roomRegistration());
     }
   };
-  publishCollabFile();
-  ensureShareHeartbeat(publishCollabFile);
+  registerWithGateway();
+  ensureShareHeartbeat(registerWithGateway);
   // Diagnostics: what the harness ctx exposes (for debugging discovery gaps).
   try {
     writeFileSync(
@@ -353,7 +415,7 @@ async function startShare(rawCtx: unknown): Promise<string> {
         hasSessionManager: !!ctx.sessionManager,
         hasGetSessionFile: typeof ctx.sessionManager?.getSessionFile,
         hasGetSessionId: typeof ctx.sessionManager?.getSessionId,
-        fdSessionFile: collabFile !== undefined,
+        fdSessionFile: sessionFileForShare !== undefined,
         sessionId: sessionIdForShare,
       }),
       "utf8",
@@ -385,10 +447,8 @@ async function startShare(rawCtx: unknown): Promise<string> {
     socket.onclose = () => {
       if (shareStopped) {
         current = null;
-        for (const file of [collabFile, collabDiscoveryFile]) {
-          if (file) {
-            try { rmSync(file, { force: true }); } catch {}
-          }
+        if (sessionIdForShare) {
+          void gatewayCall(`/v1/nodes/${encodeURIComponent(nodeId)}/rooms/${encodeURIComponent(sessionIdForShare)}`, "DELETE");
         }
         for (const p of pendingUi.values()) p.resolve({ kind: "unavailable" });
         pendingUi.clear();
@@ -404,7 +464,7 @@ async function startShare(rawCtx: unknown): Promise<string> {
         try {
           ws = connect();
           attachMessageHandlers(ws);
-          publishCollabFile();
+          registerWithGateway();
         } catch {}
       }, delay);
     };
