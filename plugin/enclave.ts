@@ -411,6 +411,27 @@ async function startShare(rawCtx: unknown): Promise<string> {
   };
   attachMessageHandlers(ws);
 
+  /** Send the snapshot as a 512KB-chunk train like the upstream collab host.
+   * One giant frame blows past the relay's frame cap and kills the guest
+   * connection right after the welcome (the "drops shortly after join"
+   * symptom on phones). */
+  async function sendSnapshot(target: number | null, snap: Snapshot): Promise<void> {
+    const CHUNK_BYTES = 512 * 1024;
+    let chunk: unknown[] = [];
+    let size = 0;
+    for (const entry of snap.entries) {
+      const enc = JSON.stringify(entry);
+      if (size + enc.length > CHUNK_BYTES && chunk.length > 0) {
+        await send({ t: "snapshot-chunk", entries: chunk, final: false }, target);
+        chunk = [];
+        size = 0;
+      }
+      chunk.push(entry);
+      size += enc.length;
+    }
+    await send({ t: "snapshot-chunk", entries: chunk, final: true }, target);
+  }
+
   async function onGuestFrame(frame: unknown, peer: number): Promise<void> {
     if (!frame || typeof frame !== "object") return;
     const f = frame;
@@ -428,7 +449,7 @@ async function startShare(rawCtx: unknown): Promise<string> {
         if (!snap) return;
         snapHeader = snap.header;
         await send({ t: "welcome", proto: COLLAB_PROTO, header: snap.header, state: stateFrame(), agents: [], entryCount: snap.entries.length }, peer);
-        await send({ t: "snapshot-chunk", entries: snap.entries, final: true }, peer);
+        await sendSnapshot(peer, snap);
         await send(buildCaps(ctx), peer);
         await send({ t: "state", state: stateFrame() }, peer);
         for (const pending of pendingUi.values()) {
@@ -497,7 +518,7 @@ async function startShare(rawCtx: unknown): Promise<string> {
           const snap = ctx.sessionManager.snapshotForReplication();
           snapHeader = snap.header;
           await send({ t: "welcome", proto: COLLAB_PROTO, header: snap.header, state: stateFrame(), agents: [], entryCount: snap.entries.length });
-          await send({ t: "snapshot-chunk", entries: snap.entries, final: true });
+          await sendSnapshot(null, snap);
         }
         return;
       }
