@@ -20,7 +20,7 @@
  */
 
 import { QrCode, renderQrHalfBlocks } from "./qrcode";
-import { readFileSync, statSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { extname, resolve } from "node:path";
 
 const COLLAB_PROTO = 3;
@@ -72,6 +72,12 @@ function formatLink(roomId: string, key: Uint8Array, token: Uint8Array): string 
   return `${RELAY.startsWith("ws://") ? "ws://" : "wss://"}${host}/r/${roomId}.${b64url(secret)}`;
 }
 
+/** Read-only variant of the share link: bare room key, no write token. */
+function formatViewLink(roomId: string, key: Uint8Array): string {
+  const host = RELAY.replace(/^wss?:\/\//, "");
+  return `${RELAY.startsWith("ws://") ? "ws://" : "wss://"}${host}/r/${roomId}.${b64url(key)}`;
+}
+
 // ── domain types for the omp runtime contract (no external type imports) ──────
 
 interface Header {
@@ -94,6 +100,7 @@ interface Models {
 interface SessionManager {
   snapshotForReplication?: () => Snapshot;
   getSessionId?: () => string;
+  getSessionFile?: () => string | undefined;
   getCwd?: () => string;
   onEntryAppended?: unknown;
 }
@@ -229,6 +236,35 @@ async function startShare(rawCtx: unknown): Promise<string> {
   current = { link, send, peers };
   showQr(ctx, link);
 
+  // Publish the room link next to the session transcript so external clients
+  // (the Omperator appserver's collab guest) can discover and join it without
+  // a user pasting a link. Path: <session file minus .jsonl>/collab.json.
+  const collabFile = (() => {
+    const file = ctx.sessionManager?.getSessionFile?.();
+    if (!file || !file.endsWith(".jsonl")) return undefined;
+    return file.slice(0, -".jsonl".length) + "/collab.json";
+  })();
+  if (collabFile) {
+    try {
+      const dir = collabFile.slice(0, collabFile.lastIndexOf("/"));
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        collabFile,
+        JSON.stringify({
+          link,
+          viewLink: formatViewLink(roomId, rawKey),
+          roomId,
+          relayUrl: RELAY,
+          updatedAt: new Date().toISOString(),
+        }, null, 2),
+        "utf8",
+      );
+    } catch (err) {
+      try { process?.stderr?.write?.(`enclave: failed to publish collab.json: ${String(err)}
+`); } catch {}
+    }
+  }
+
   ws.onmessage = async (ev: unknown) => {
     if (ev && typeof ev === "object" && "data" in ev) {
       const data = ev.data;
@@ -359,6 +395,9 @@ async function startShare(rawCtx: unknown): Promise<string> {
 
   ws.onclose = () => {
     current = null;
+    if (collabFile) {
+      try { rmSync(collabFile, { force: true }); } catch {}
+    }
     for (const p of pendingUi.values()) p.resolve({ kind: "unavailable" });
     pendingUi.clear();
   };
