@@ -20,8 +20,9 @@
  */
 
 import { QrCode, renderQrHalfBlocks } from "./qrcode";
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { extname, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { extname, join, resolve } from "node:path";
+import { homedir } from "node:os";
 
 const COLLAB_PROTO = 3;
 const ROOM_ID_BYTES = 16;
@@ -195,11 +196,21 @@ export default function activate(ctx: unknown): void {
     description: "Share this session to the Enclave app (collab + control channel)",
     handler: (_args: string, cmdCtx: unknown) => startShare(cmdCtx),
   });
-  if (process.env.ENCLAVE_SHARE === "1") {
+  if (process.env.ENCLAVE_SHARE === "1" || autoShareMarker()) {
     runtime.on?.("session_start", (_e: unknown, hookCtx: unknown) => startShare(hookCtx ?? ctx));
   }
   installPlanReview();
   installAsk(runtime);
+}
+
+/** ~/.omp/enclave-share: a persistent opt-in so auto-sharing needs no env
+ * (handy when a session's runtime outlives the shell that started it). */
+function autoShareMarker(): boolean {
+  try {
+    return existsSync(join(homedir(), ".omp", "enclave-share"));
+  } catch {
+    return false;
+  }
 }
 
 async function startShare(rawCtx: unknown): Promise<string> {
