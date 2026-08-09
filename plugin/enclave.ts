@@ -207,6 +207,19 @@ function autoShareMarker(): boolean {
   }
 }
 
+/** Find the session JSONL this process has open, via /proc/self/fd. Covers
+ * harness-spawned runtimes whose extension ctx exposes neither getSessionFile
+ * nor getSessionId. Linux-only; returns undefined elsewhere. */
+function discoverSessionFileFromFds(): string | undefined {
+  try {
+    for (const fd of readdirSync("/proc/self/fd")) {
+      const target = readlinkSync(`/proc/self/fd/${fd}`);
+      if (target.endsWith(".jsonl") && target.includes("/sessions/")) return target;
+    }
+  } catch {}
+  return undefined;
+}
+
 let shareStopped = false;
 
 async function startShare(rawCtx: unknown): Promise<string> {
@@ -221,20 +234,6 @@ async function startShare(rawCtx: unknown): Promise<string> {
   const key = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt", "decrypt"]);
   const link = formatLink(roomId, rawKey, writeToken);
   const shareToken = b64url(rand(32)); // guest auth token for this share (never embedded in the link)
-
-  // Diagnostics: what the harness ctx exposes (for debugging discovery gaps).
-  try {
-    writeFileSync(
-      `/tmp/enclave-ctx-${process.pid}.json`,
-      JSON.stringify({
-        hasSessionManager: !!ctx.sessionManager,
-        hasGetSessionFile: typeof ctx.sessionManager?.getSessionFile,
-        hasGetSessionId: typeof ctx.sessionManager?.getSessionId,
-        sessionId: sessionIdForShare,
-      }),
-      "utf8",
-    );
-  } catch {}
 
   const peers = new Map<number, string>();
   let reconnectAttempt = 0;
@@ -268,7 +267,7 @@ async function startShare(rawCtx: unknown): Promise<string> {
   // a user pasting a link. Path: <session file minus .jsonl>/collab.json.
   const sessionIdForShare = ctx.sessionManager?.getSessionId?.() ?? "";
   const collabFile = (() => {
-    const file = ctx.sessionManager?.getSessionFile?.();
+    const file = ctx.sessionManager?.getSessionFile?.() ?? discoverSessionFileFromFds();
     if (!file || !file.endsWith(".jsonl")) return undefined;
     return file.slice(0, -".jsonl".length) + "/collab.json";
   })();
@@ -297,6 +296,20 @@ async function startShare(rawCtx: unknown): Promise<string> {
     }
   };
   publishCollabFile();
+  // Diagnostics: what the harness ctx exposes (for debugging discovery gaps).
+  try {
+    writeFileSync(
+      `/tmp/enclave-ctx-${process.pid}.json`,
+      JSON.stringify({
+        hasSessionManager: !!ctx.sessionManager,
+        hasGetSessionFile: typeof ctx.sessionManager?.getSessionFile,
+        hasGetSessionId: typeof ctx.sessionManager?.getSessionId,
+        fdSessionFile: collabFile !== undefined,
+        sessionId: sessionIdForShare,
+      }),
+      "utf8",
+    );
+  } catch {}
 
   const attachMessageHandlers = (socket: WebSocket): void => {
     socket.onmessage = async (ev: unknown) => {
