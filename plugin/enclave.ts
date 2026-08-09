@@ -19,7 +19,6 @@
  *   guest→host  hello / prompt / abort / enclave-cmd / ui-response
  */
 
-import { QrCode, renderQrHalfBlocks } from "./qrcode";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { homedir } from "node:os";
@@ -71,6 +70,14 @@ function formatLink(roomId: string, key: Uint8Array, token: Uint8Array): string 
   const secret = new Uint8Array(key.byteLength + token.byteLength); secret.set(key, 0); secret.set(token, key.byteLength);
   const host = RELAY.replace(/^wss?:\/\//, "");
   return `${RELAY.startsWith("ws://") ? "ws://" : "wss://"}${host}/r/${roomId}.${b64url(secret)}`;
+}
+
+/** Constant-time string equality for secrets (length check + XOR accumulate). */
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
 }
 
 /** Read-only variant of the share link: bare room key, no write token. */
@@ -145,9 +152,9 @@ interface WebSocketWithBinary {
 
 // ── the extension ─────────────────────────────────────────────────────────────
 
-// One share per omp process. Re-running /enclave re-shows the QR for the existing
-// share instead of opening a second relay socket + duplicate handlers (which crashed).
-let current: { link: string; send: (frame: unknown, peer?: number) => Promise<void>; peers: Map<number, string> } | null = null;
+// One share per omp process. Re-running /enclave returns the existing share
+// instead of opening a second relay socket + duplicate handlers (which crashed).
+let current: { link: string; token: string; send: (frame: unknown, peer?: number) => Promise<void>; peers: Map<number, string> } | null = null;
 
 let uiReqSeq = 0;
 type GuestUiResult = { kind: "answered"; value: string | undefined } | { kind: "unavailable" };
@@ -173,19 +180,6 @@ function bound(ctx: Runtime, name: string): ((...args: unknown[]) => unknown) | 
     if (typeof afn === "function") return (...args: unknown[]) => afn.call(api, ...args) as unknown;
   }
   return undefined;
-}
-
-function showQr(ctx: Runtime, link: string): void {
-  try {
-    const qr = renderQrHalfBlocks(QrCode.encodeText(link, "M"));
-    const text = ["", "enclave: sharing this session — scan to pair", "", ...qr, "", link, ""].join("\n");
-    if (api?.sendMessage) {
-      api.sendMessage({ customType: "enclave-share", content: text, display: true, attribution: "system" });
-    } else {
-      log(ctx, text);
-    }
-    process?.stderr?.write?.(`enclave: sharing ${link}\n`);
-  } catch { /* headless / no TUI */ }
 }
 
 export default function activate(ctx: unknown): void {
@@ -216,13 +210,14 @@ function autoShareMarker(): boolean {
 async function startShare(rawCtx: unknown): Promise<string> {
   const ctx = rawCtx as unknown as Runtime; // omp command context is a stable runtime contract
   installAsk(ctx);
-  if (current) { showQr(ctx, current.link); return current.link; }
+  if (current) return current.link;
 
   const roomId = b64url(rand(ROOM_ID_BYTES));
   const rawKey = rand(32);
   const writeToken = rand(WRITE_TOKEN_BYTES);
   const key = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt", "decrypt"]);
   const link = formatLink(roomId, rawKey, writeToken);
+  const shareToken = b64url(rand(32)); // guest auth token for this share (never embedded in the link)
 
   const peers = new Map<number, string>();
   const ws = new WebSocket(`${RELAY}/r/${roomId}?role=host`);
@@ -244,8 +239,7 @@ async function startShare(rawCtx: unknown): Promise<string> {
   });
   let snapHeader: Header | undefined;
 
-  current = { link, send, peers };
-  showQr(ctx, link);
+  current = { link, token: shareToken, send, peers };
 
   // Publish the room link next to the session transcript so external clients
   // (the Omperator appserver's collab guest) can discover and join it without
@@ -258,7 +252,7 @@ async function startShare(rawCtx: unknown): Promise<string> {
   if (collabFile) {
     try {
       const dir = collabFile.slice(0, collabFile.lastIndexOf("/"));
-      mkdirSync(dir, { recursive: true });
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeFileSync(
         collabFile,
         JSON.stringify({
@@ -266,9 +260,10 @@ async function startShare(rawCtx: unknown): Promise<string> {
           viewLink: formatViewLink(roomId, rawKey),
           roomId,
           relayUrl: RELAY,
+          token: shareToken,
           updatedAt: new Date().toISOString(),
         }, null, 2),
-        "utf8",
+        { encoding: "utf8", mode: 0o600 },
       );
     } catch (err) {
       try { process?.stderr?.write?.(`enclave: failed to publish collab.json: ${String(err)}
@@ -304,6 +299,11 @@ async function startShare(rawCtx: unknown): Promise<string> {
     if (!("t" in f) || typeof f.t !== "string") return;
     switch (f.t) {
       case "hello": {
+        const presented = "enclaveToken" in f && typeof f.enclaveToken === "string" ? f.enclaveToken : null;
+        if (presented === null || !timingSafeEqual(presented, shareToken)) {
+          await send({ t: "error", message: "not authorized" }, peer);
+          return;
+        }
         const name = "name" in f && typeof f.name === "string" ? f.name : "";
         peers.set(peer, (name || `guest-${peer}`).slice(0, 64));
         const snap = ctx.sessionManager?.snapshotForReplication?.();
@@ -414,11 +414,6 @@ async function startShare(rawCtx: unknown): Promise<string> {
   };
 
   return link;
-}
-
-function log(ctx: Runtime, msg: string): void {
-  try { ctx.ui?.write?.(msg); } catch {}
-  try { process?.stderr?.write?.(msg + "\n"); } catch {}
 }
 
 function buildCaps(rawCtx: unknown): Record<string, unknown> {
