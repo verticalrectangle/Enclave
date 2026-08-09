@@ -221,6 +221,16 @@ function discoverSessionFileFromFds(): string | undefined {
 }
 
 let shareStopped = false;
+let shareHeartbeat: ReturnType<typeof setInterval> | undefined;
+/** One per-process timer that refreshes collab.json while a share is live,
+ * so the gateway can treat a fresh file as a live room and drop stale ones. */
+function ensureShareHeartbeat(publish: () => void): void {
+  if (shareHeartbeat) return;
+  shareHeartbeat = setInterval(() => {
+    if (shareStopped || current === null) return;
+    publish();
+  }, 30_000);
+}
 
 async function startShare(rawCtx: unknown): Promise<string> {
   const ctx = rawCtx as unknown as Runtime; // omp command context is a stable runtime contract
@@ -296,6 +306,7 @@ async function startShare(rawCtx: unknown): Promise<string> {
     }
   };
   publishCollabFile();
+  ensureShareHeartbeat(publishCollabFile);
   // Diagnostics: what the harness ctx exposes (for debugging discovery gaps).
   try {
     writeFileSync(
